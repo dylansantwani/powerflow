@@ -124,7 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let monitor = PowerMonitor()
     private let markers = MarkerWatcher()
     private let anchor = AnchorWindow()
-    private var observer: AnyObject?
+    private var shownLabel: StatusLabel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -152,7 +152,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             rootView: PanelRoot(monitor: monitor)
         )
 
+        monitor.showsWattsInMenuBar = Settings.shared.menuBarStyle == .iconAndWatts
+        monitor.onSnapshot = { [weak self] snapshot in
+            self?.updateStatusLabel()
+            self?.markers.check(snapshot, settings: .shared)
+        }
         updateStatusLabel()
+        markers.check(monitor.snapshot, settings: .shared)
 
         // A full menu bar can leave the status item unreachable, so there is
         // always a keyboard way in.
@@ -214,15 +220,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             }
         }
-        observer = NotificationCenter.default.addObserver(
-            forName: .powerSnapshotChanged, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateStatusLabel() }
-        }
-        // The monitor publishes on a timer; mirror it into the menu-bar label.
-        Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.updateStatusLabel() }
-        }
     }
 
     /// True when the bitmap contains more than one distinct colour, i.e. the
@@ -243,24 +240,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return false
     }
 
+    /// Everything the menu-bar item displays.
+    private struct StatusLabel: Equatable {
+        var symbol: String
+        var title: String
+        var toolTip: String
+    }
+
+    /// Touches the button only where something changed. Assigning an image or a
+    /// title makes AppKit redraw the item and ship a new picture of it to the
+    /// menu bar, even when it is identical to the one already there.
     private func updateStatusLabel() {
         guard let button = statusItem.button else { return }
         let s = monitor.snapshot
-        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-        button.image = NSImage(
-            systemSymbolName: symbolName(for: s),
-            accessibilityDescription: "Battery"
-        )?.withSymbolConfiguration(config)
+        let title: String
         switch Settings.shared.menuBarStyle {
-        case .iconOnly:
-            button.title = ""
-        case .iconAndPercent:
-            button.title = " \(Int(s.percent.rounded()))%"
-        case .iconAndWatts:
-            button.title = String(format: " %.0fW", s.systemLoad)
+        case .iconOnly: title = ""
+        case .iconAndPercent: title = " \(Int(s.percent.rounded()))%"
+        case .iconAndWatts: title = String(format: " %.0fW", s.systemLoad)
         }
-        button.toolTip = tooltip(for: s)
-        markers.check(s, settings: .shared)
+        let label = StatusLabel(symbol: symbolName(for: s), title: title, toolTip: tooltip(for: s))
+        guard label != shownLabel else { return }
+
+        if label.symbol != shownLabel?.symbol {
+            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+            button.image = NSImage(
+                systemSymbolName: label.symbol, accessibilityDescription: "Battery"
+            )?.withSymbolConfiguration(config)
+        }
+        if label.title != shownLabel?.title { button.title = label.title }
+        if label.toolTip != shownLabel?.toolTip { button.toolTip = label.toolTip }
+        shownLabel = label
     }
 
     private func symbolName(for s: PowerSnapshot) -> String {
@@ -291,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let raw = sender.representedObject as? String,
               let style = Settings.MenuBarStyle(rawValue: raw) else { return }
         Settings.shared.menuBarStyle = style
+        monitor.showsWattsInMenuBar = style == .iconAndWatts
         updateStatusLabel()
     }
 
@@ -311,19 +322,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            monitor.refresh()
-            monitor.refreshApps()
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }
     }
 
+    func popoverWillShow(_ notification: Notification) {
+        monitor.panelWillOpen()
+    }
+
+    /// Reopened while still closing, the popover reports that close after the
+    /// new opening. Saying so again once it is up keeps the panel live.
     func popoverDidShow(_ notification: Notification) {
-        monitor.isPanelVisible = true
+        monitor.panelWillOpen()
     }
 
     func popoverDidClose(_ notification: Notification) {
-        monitor.isPanelVisible = false
+        monitor.panelDidClose()
     }
 
     /// True when the status item sits somewhere the user can actually click it.
@@ -344,8 +359,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.performClose(nil)
             return
         }
-        monitor.refresh()
-        monitor.refreshApps()
         if statusItemIsReachable, let button = statusItem.button {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         } else {
@@ -409,10 +422,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
     }
-}
-
-extension Notification.Name {
-    static let powerSnapshotChanged = Notification.Name("PowerFlow.snapshotChanged")
 }
 
 /// Wraps the panel so it re-renders whenever the monitor publishes.
