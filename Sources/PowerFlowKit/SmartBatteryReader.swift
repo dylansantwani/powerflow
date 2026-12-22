@@ -118,11 +118,11 @@ public struct SmartBatteryReader {
 
         // --- health / vitals -------------------------------------------------
         var health: Double?
-        if let nominal = double(props["NominalChargeCapacity"]),
-           let design = double(props["DesignCapacity"]), design > 0 {
+        if let nominal = capacity("NominalChargeCapacity", in: props, batteryData),
+           let design = capacity("DesignCapacity", in: props, batteryData), design > 0 {
             health = (nominal / design) * 100
-        } else if let raw = double(props["AppleRawMaxCapacity"]),
-                  let design = double(props["DesignCapacity"]), design > 0 {
+        } else if let raw = capacity("AppleRawMaxCapacity", in: props, batteryData),
+                  let design = capacity("DesignCapacity", in: props, batteryData), design > 0 {
             health = (raw / design) * 100
         }
 
@@ -139,8 +139,9 @@ public struct SmartBatteryReader {
         // roughly 15%.
         let cells = ((props["BatteryData"] as? [String: Any])?["CellVoltage"] as? [Any])?.count ?? 3
         let nominalVolts = Double(max(1, cells)) * 3.8
-        let remainingMah = double(props["AppleRawCurrentCapacity"])
-        let fullMah = double(props["NominalChargeCapacity"]) ?? double(props["AppleRawMaxCapacity"])
+        let remainingMah = capacity("AppleRawCurrentCapacity", in: props, batteryData)
+        let fullMah = capacity("NominalChargeCapacity", in: props, batteryData)
+            ?? capacity("AppleRawMaxCapacity", in: props, batteryData)
         let remainingWh = remainingMah.map { $0 / 1000 * nominalVolts }
         let fullWh = fullMah.map { $0 / 1000 * nominalVolts }
 
@@ -162,6 +163,15 @@ public struct SmartBatteryReader {
             remainingWh: remainingWh,
             fullWh: fullWh
         )
+    }
+
+    /// A pack capacity in mAh. macOS 27 dropped these keys from the top level
+    /// of the node and publishes them only inside `BatteryData`; earlier systems
+    /// have them at the top, which stays the first choice.
+    private static func capacity(
+        _ key: String, in props: [String: Any], _ batteryData: [String: Any]
+    ) -> Double? {
+        double(props[key]) ?? double(batteryData[key])
     }
 
     // MARK: - number coercion

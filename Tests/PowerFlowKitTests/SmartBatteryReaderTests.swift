@@ -34,6 +34,27 @@ private func props(
     return d
 }
 
+/// The same node on macOS 27.3, where the capacity keys exist only inside
+/// `BatteryData`, and neither `Temperature` nor `CellVoltage` is published.
+private func macOS27Props() -> [String: Any] {
+    [
+        "ExternalConnected": false,
+        "IsCharging": false,
+        "FullyCharged": false,
+        "CurrentCapacity": 58,
+        "MaxCapacity": 100,
+        "Voltage": 12078,
+        "Amperage": -1200,
+        "CycleCount": 87,
+        "BatteryData": [
+            "DesignCapacity": 6249,
+            "NominalChargeCapacity": 5751,
+            "AppleRawMaxCapacity": 5599,
+            "AppleRawCurrentCapacity": 3192,
+        ],
+    ]
+}
+
 final class SmartBatteryReaderTests: XCTestCase {
 
     /// The reference screenshot's state: a load bigger than the adapter can
@@ -123,6 +144,33 @@ final class SmartBatteryReaderTests: XCTestCase {
         XCTAssertEqual(s.temperature ?? 0, 29.82, accuracy: 0.01)
         XCTAssertNil(s.timeRemaining, "65535 means unknown")
         XCTAssertEqual(s.adapterWatts, 94)
+    }
+
+    /// macOS 27 moved the capacity keys into `BatteryData`. Missing them there
+    /// leaves the panel with no health and no runtime.
+    func testCapacitiesAreFoundInBatteryData() throws {
+        let s = SmartBatteryReader.snapshot(from: macOS27Props())
+        XCTAssertEqual(try XCTUnwrap(s.health), 5751.0 / 6249.0 * 100, accuracy: 0.001)
+        // No CellVoltage to count, so the pack is taken as 3 cells: 11.4 V.
+        XCTAssertEqual(try XCTUnwrap(s.remainingWh), 3.192 * 11.4, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(s.fullWh), 5.751 * 11.4, accuracy: 0.001)
+        XCTAssertEqual(s.percent, 58)
+        XCTAssertEqual(s.cycleCount, 87)
+        XCTAssertNil(s.temperature, "not published here, so not invented")
+    }
+
+    /// Where both places carry a key, the top level is the one older systems
+    /// have always been read from, so it must keep winning.
+    func testTopLevelCapacitiesWinOverBatteryData() throws {
+        var p = macOS27Props()
+        p["DesignCapacity"] = 6000
+        p["NominalChargeCapacity"] = 5400
+        p["AppleRawMaxCapacity"] = 5300
+        p["AppleRawCurrentCapacity"] = 3000
+        let s = SmartBatteryReader.snapshot(from: p)
+        XCTAssertEqual(try XCTUnwrap(s.health), 90, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(s.remainingWh), 3.0 * 11.4, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(s.fullWh), 5.4 * 11.4, accuracy: 0.001)
     }
 
     func testPercentIsClamped() {
