@@ -99,16 +99,33 @@ Three sources, each used for what it is actually good at:
 
 | Source | Used for | Refresh |
 | --- | --- | --- |
-| **SMC** (`PDTR`, `B0AC`, `B0AV`) | adapter watts, battery current and voltage | ~1 s |
+| **SMC** (`PDTR`, `B0AC`, `B0AV`) | adapter watts, battery current and voltage | ~1 s, read as below |
 | **IOPowerSources** | charge %, cable state, charging, time remaining | on change |
 | **`AppleSmartBattery`** | health, cycles, temperature, adapter identity, pack capacity | ~60 s |
-| **`proc_pid_rusage`** | per-process energy for the app list | 3 s |
+| **`proc_pid_rusage`** | per-process energy for the app list | 3 s, panel open |
 
 The obvious approach — read `AppleSmartBattery`'s `PowerTelemetryData` — turns
 out to republish only about **once a minute**, which is useless for a live
 diagram. The SMC exposes the same quantities as sensors that update every
 second, so that is what the app runs on. `AppleSmartBattery` is still read for
 the slow-moving facts, where a minute of staleness costs nothing.
+
+### How often it reads
+
+Only as often as something on screen can show the result:
+
+| State | Sensors | App list |
+| --- | --- | --- |
+| Panel open | 1 s | 3 s |
+| Closed, item shows watts | 3 s | baseline only, once a minute |
+| Closed, icon or percentage | 15 s | baseline only, once a minute |
+| Display asleep | paused | paused |
+
+Cable and charge changes arrive as IOPowerSources notifications in every state,
+so the icon and the marker alerts do not wait for the next read. What can be out
+of date with the panel closed is the wattage in the item's tooltip, by up to
+about 20 s. Every timer carries a tolerance, so macOS can fold its wakeups into
+others.
 
 ### Runtime remaining
 
@@ -123,7 +140,8 @@ figure overstates runtime by about 15%. Cell count comes from the pack itself.
 On this machine that yields 71.2 Wh design capacity, against Apple's published
 70 Wh — the right answer.
 
-The load is averaged over 60 s. An estimate computed from an instantaneous
+The load is averaged over 60 s, weighted by time because readings do not arrive
+at a steady rate. An estimate computed from an instantaneous
 reading swings between one hour and five as the load spikes.
 
 ### Draw by app
@@ -198,7 +216,7 @@ and the proportions hold at any panel size. Where this file says "the reference"
 that is what it means.
 
 ```bash
-swift test                                  # 28 tests, no hardware needed
+swift test                                  # 99 tests, no hardware needed
 ./build.sh                                  # bundle without installing
 
 .build/release/PowerFlow --probe            # current reading, balance check, runtime
@@ -266,9 +284,24 @@ animated for longer than the gap between readings, so a new animation began
 before the last ended and the view never settled; left running behind a closed
 popover that was a permanent 120 fps render loop measuring 21–34% of a core.
 Absurd in an app whose job is watching power, and it inflated the very number on
-screen. It is now a fraction of a percent closed. The first publish on opening
+screen. The first publish on opening
 is wrapped in a transaction with animations disabled, so the panel does not
 lurch from a stale reading to the current one each time it appears.
+
+Closed, the app used to keep reading once a second, list every process every
+three, and reassign an identical menu-bar icon each second, which makes AppKit
+redraw the item and send it to the menu bar again. That last one alone was about
+half the work. Measured on an M5 MacBook Pro with `proc_pid_rusage`, panel
+closed, icon only:
+
+| | before | now |
+| --- | --- | --- |
+| CPU, of one core | 1.7% | **0.01–0.2%** |
+| CPU energy | 10 mW | **under 5 mW** |
+| wakeups per second | 13 | **0.1–2** |
+
+An open panel costs what it did before: about 15% of a core, nearly all of it
+animation.
 
 Note that pixel capture cannot verify any of this: `cacheDisplay` renders the
 model layer, not the presentation layer, so a screenshot taken mid-animation
@@ -304,12 +337,15 @@ Sources/PowerFlowKit/     no UI, fully tested
   AppEnergySampler.swift  per-process energy, folded into per-app watts
   RuntimeEstimate.swift   runtime left, and the rolling load average
   SampleGuard.swift       rejects readings that cannot be true
+  PowerSmoother.swift     calms jitter without unbalancing the flows
+  SamplingCadence.swift   how often to read, given what is on screen
   Format.swift            "87.77 W" on ribbons, "104W" on the machine's card
 Sources/PowerFlow/        the app
   Spec.swift              every measured constant, in reference pixels
   BatteryPillView.swift   pill, status glyphs, draggable markers
   SankeyView.swift        nodes, ribbons, labels
   AppDrawView.swift       runtime card and the per-app rows
+  PowerMonitor.swift      reads on that cadence, feeds the panel and the item
   RunningApps.swift       pid to application name and icon
   PanelView.swift         the popover
   Settings.swift          markers, notifications, launch at login, label style
