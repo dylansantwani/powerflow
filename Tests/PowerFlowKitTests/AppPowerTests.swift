@@ -175,7 +175,8 @@ final class SampleGuardTests: XCTestCase {
                                  batteryPower: 0, systemLoad: 46.8)
         let glitch = PowerSnapshot(externalConnected: true, adapterPower: 0,
                                    batteryPower: -31.8, systemLoad: 31.8)
-        let fixed = SampleGuard.reconcile(glitch, previous: good)
+        var sampleGuard = SampleGuard()
+        let fixed = sampleGuard.reconcile(glitch, previous: good)
         XCTAssertEqual(fixed.adapterPower, 46.8, accuracy: 1e-9)
         XCTAssertEqual(fixed.systemLoad, 46.8, accuracy: 1e-9)
     }
@@ -186,7 +187,8 @@ final class SampleGuardTests: XCTestCase {
                                  batteryPower: 0, systemLoad: 46.8)
         let unplugged = PowerSnapshot(externalConnected: false, adapterPower: 0,
                                       batteryPower: -14.3, systemLoad: 14.3)
-        let fixed = SampleGuard.reconcile(unplugged, previous: good)
+        var sampleGuard = SampleGuard()
+        let fixed = sampleGuard.reconcile(unplugged, previous: good)
         XCTAssertFalse(fixed.externalConnected)
         XCTAssertEqual(fixed.adapterPower, 0)
         XCTAssertEqual(fixed.systemLoad, 14.3, accuracy: 1e-9)
@@ -198,12 +200,90 @@ final class SampleGuardTests: XCTestCase {
                                  batteryPower: -14.3, systemLoad: 14.3)
         let glitch = PowerSnapshot(externalConnected: false, adapterPower: 0,
                                    batteryPower: 0, systemLoad: 0)
-        XCTAssertEqual(SampleGuard.reconcile(glitch, previous: good).systemLoad, 14.3, accuracy: 1e-9)
+        var sampleGuard = SampleGuard()
+        XCTAssertEqual(sampleGuard.reconcile(glitch, previous: good).systemLoad, 14.3, accuracy: 1e-9)
     }
 
     /// With no history there is nothing to fall back on.
     func testFirstSamplePassesThrough() {
         let first = PowerSnapshot(externalConnected: true, adapterPower: 0, systemLoad: 0)
-        XCTAssertEqual(SampleGuard.reconcile(first, previous: nil).adapterPower, 0)
+        var sampleGuard = SampleGuard()
+        XCTAssertEqual(sampleGuard.reconcile(first, previous: nil).adapterPower, 0)
+    }
+
+    /// An adapter that is attached but really delivers nothing - a charger too
+    /// weak to help, or one that has given up. The caller feeds the guard its
+    /// own output back, so a held value must not become the evidence for
+    /// holding it again.
+    func testSustainedZeroAdapterIsHeldOnlyOnce() {
+        let stalled = PowerSnapshot(externalConnected: true, adapterPower: 0,
+                                    batteryPower: -31.8, systemLoad: 31.8)
+        var sampleGuard = SampleGuard()
+        var shown = PowerSnapshot(externalConnected: true, adapterPower: 46.8,
+                                  batteryPower: 0, systemLoad: 46.8)
+        var adapter: [Double] = []
+        for _ in 0..<30 {
+            shown = sampleGuard.reconcile(stalled, previous: shown)
+            adapter.append(shown.adapterPower)
+        }
+        XCTAssertEqual(adapter, [46.8] + [Double](repeating: 0, count: 29))
+        XCTAssertEqual(shown, stalled)
+    }
+
+    /// The caller smooths what the guard returns, so the previous adapter figure
+    /// decays towards zero instead of reaching it. That tail must not earn a
+    /// second hold.
+    func testLingeringPreviousValueDoesNotRearm() {
+        let good = PowerSnapshot(externalConnected: true, adapterPower: 20,
+                                 batteryPower: 0, systemLoad: 20)
+        let stalled = PowerSnapshot(externalConnected: true, adapterPower: 0,
+                                    batteryPower: -20, systemLoad: 20)
+        var sampleGuard = SampleGuard()
+        _ = sampleGuard.reconcile(stalled, previous: good)
+        for _ in 0..<5 {
+            XCTAssertEqual(sampleGuard.reconcile(stalled, previous: good), stalled)
+        }
+    }
+
+    /// Both rules draw on one budget: a zero adapter followed by a zero load is
+    /// two bad readings in a row, not two first offences.
+    func testRulesShareOneHold() {
+        let good = PowerSnapshot(externalConnected: true, adapterPower: 46.8,
+                                 batteryPower: 0, systemLoad: 46.8)
+        let noAdapter = PowerSnapshot(externalConnected: true, adapterPower: 0,
+                                      batteryPower: -31.8, systemLoad: 31.8)
+        let noLoad = PowerSnapshot(externalConnected: true, adapterPower: 46.8,
+                                   batteryPower: 46.8, systemLoad: 0)
+        var sampleGuard = SampleGuard()
+        XCTAssertEqual(sampleGuard.reconcile(noAdapter, previous: good).adapterPower, 46.8)
+        XCTAssertEqual(sampleGuard.reconcile(noLoad, previous: good), noLoad)
+    }
+
+    /// Glitches that are separated by a good reading are each still hidden.
+    func testGoodReadingRearms() {
+        let good = PowerSnapshot(externalConnected: true, adapterPower: 46.8,
+                                 batteryPower: 0, systemLoad: 46.8)
+        let glitch = PowerSnapshot(externalConnected: true, adapterPower: 0,
+                                   batteryPower: -31.8, systemLoad: 31.8)
+        var sampleGuard = SampleGuard()
+        var shown = good
+        for reading in [glitch, good, glitch, good, glitch] {
+            shown = sampleGuard.reconcile(reading, previous: shown)
+            XCTAssertEqual(shown.adapterPower, 46.8, accuracy: 1e-9)
+        }
+        shown = sampleGuard.reconcile(glitch, previous: shown)
+        XCTAssertEqual(shown.adapterPower, 0)
+    }
+
+    func testResetRearms() {
+        let good = PowerSnapshot(externalConnected: true, adapterPower: 46.8,
+                                 batteryPower: 0, systemLoad: 46.8)
+        let glitch = PowerSnapshot(externalConnected: true, adapterPower: 0,
+                                   batteryPower: -31.8, systemLoad: 31.8)
+        var sampleGuard = SampleGuard()
+        _ = sampleGuard.reconcile(glitch, previous: good)
+        XCTAssertEqual(sampleGuard.reconcile(glitch, previous: good).adapterPower, 0)
+        sampleGuard.reset()
+        XCTAssertEqual(sampleGuard.reconcile(glitch, previous: good).adapterPower, 46.8)
     }
 }
