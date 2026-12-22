@@ -98,26 +98,58 @@ public enum AppPowerAggregator {
 /// the apps a person actually runs; root-owned daemons are skipped rather than
 /// guessed at.
 public final class AppEnergySampler {
+    /// Shortest stretch worth measuring, in seconds. Over a few milliseconds
+    /// the result says which process happened to be running, not what each app
+    /// draws.
+    static let minimumInterval: TimeInterval = 1
+
     private var previous: [Int32: ProcessSample] = [:]
     private var lastSampledAt: Date?
+    private let readProcesses: () -> [ProcessSample]
 
-    public init() {}
+    public convenience init() {
+        self.init(readProcesses: Self.readAll)
+    }
+
+    /// Lets tests supply the counters.
+    init(readProcesses: @escaping () -> [ProcessSample]) {
+        self.readProcesses = readProcesses
+    }
+
+    /// Reads the counters and measures from here on, discarding whatever was
+    /// used since the last baseline.
+    public func rebaseline(now: Date = Date()) {
+        store(readProcesses(), at: now)
+    }
 
     /// Samples now and returns per-app watts measured since the previous call.
+    ///
     /// The first call has nothing to compare against and returns an empty list.
+    /// So does one that comes too soon after the last, which leaves the baseline
+    /// alone: the next call then measures the whole stretch.
     public func sample(appNames: [Int32: String] = [:], now: Date = Date()) -> [AppPower] {
-        let current = Self.readAll()
-        defer {
-            previous = Dictionary(uniqueKeysWithValues: current.map { ($0.pid, $0) })
-            lastSampledAt = now
+        // A negative interval means the clock was set back. The baseline's time
+        // is meaningless then, and waiting to pass it again could take hours.
+        guard let last = lastSampledAt, now >= last else {
+            rebaseline(now: now)
+            return []
         }
-        guard let last = lastSampledAt else { return [] }
+        let interval = now.timeIntervalSince(last)
+        guard interval >= Self.minimumInterval else { return [] }
+
+        let current = readProcesses()
+        defer { store(current, at: now) }
         return AppPowerAggregator.aggregate(
             previous: previous,
             current: current,
-            interval: now.timeIntervalSince(last),
+            interval: interval,
             appNames: appNames
         )
+    }
+
+    private func store(_ samples: [ProcessSample], at now: Date) {
+        previous = Dictionary(uniqueKeysWithValues: samples.map { ($0.pid, $0) })
+        lastSampledAt = now
     }
 
     /// Total energy counter across all readable processes, for diagnostics.
