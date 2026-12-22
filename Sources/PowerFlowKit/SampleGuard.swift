@@ -35,6 +35,8 @@ public struct SampleGuard {
         }
         // A zero that follows a zero is not a dropped sample.
         guard !hasHeld, let previous,
+              // Flows from the other side of a cable change describe another state.
+              previous.externalConnected == fresh.externalConnected,
               (lostAdapter && previous.adapterPower > Self.negligible)
                 || (lostLoad && previous.systemLoad > Self.negligible)
         else { return fresh }

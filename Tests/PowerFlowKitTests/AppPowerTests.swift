@@ -375,6 +375,18 @@ final class SampleGuardTests: XCTestCase {
         XCTAssertEqual(fixed.systemLoad, 14.3, accuracy: 1e-9)
     }
 
+    /// The flows held must belong to the same cable state. Pulling the cable
+    /// while the battery sensor drops a sample must not leave the old adapter
+    /// wattage arriving through a cable that is gone.
+    func testNothingIsHeldAcrossACableChange() {
+        var sampleGuard = SampleGuard()
+        let plugged = PowerSnapshot(externalConnected: true, adapterPower: 18,
+                                    batteryPower: 0, systemLoad: 18)
+        let unplugged = PowerSnapshot(externalConnected: false, adapterPower: 0,
+                                      batteryPower: 0, systemLoad: 0)
+        XCTAssertEqual(sampleGuard.reconcile(unplugged, previous: plugged), unplugged)
+    }
+
     /// A running machine always consumes something.
     func testZeroLoadIsRejected() {
         let good = PowerSnapshot(externalConnected: false, adapterPower: 0,
